@@ -31,7 +31,7 @@ object AppUpdater {
     fun checkAndPrompt(
         activity: Activity,
         scope: CoroutineScope,
-        repository: String,
+        repository: String = "",
         interactive: Boolean = true,
         distribution: Distribution? = null,
     ) {

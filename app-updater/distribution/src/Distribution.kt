@@ -85,7 +85,11 @@ class Distribution(origin: String, trusted: Set<String>) {
             require(icon.startsWith(prefix) && icon.removePrefix(prefix).matches(Regex("[a-f0-9]{64}\\.png")))
             parse(item.getJSONObject("release"), item.getString("id")).copy(
                 name = item.getString("name"), iconPath = icon.removePrefix(base.toString()))
-        }.filter { it.pkg != context.packageName && certificates.containsAll(it.signers) }
+        }.filter { candidate ->
+            if (candidate.pkg == context.packageName) {
+                candidate.installed(context)?.second == candidate.signers
+            } else certificates.containsAll(candidate.signers)
+        }
     }
 
     internal suspend fun icon(item: Candidate, pixels: Int) = withContext(Dispatchers.IO) {

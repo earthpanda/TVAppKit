@@ -11,7 +11,7 @@ import kotlinx.coroutines.*
 import java.io.File
 
 internal enum class Phase { IDLE, QUEUED, ACTIVE, STOPPING, PAUSED, CHECKING, READY, FAILED }
-internal class Listing(val app: Candidate, val file: File) {
+internal class Listing(val app: Candidate, val file: File, val isHost: Boolean = false) {
     val id get() = app.release.sha256
     var installed = false
     var newer = false
@@ -19,7 +19,14 @@ internal class Listing(val app: Candidate, val file: File) {
     var phase = Phase.IDLE
     var percent = 0
     var error = ""
-    val action: String get() = if (installed) "打开" else when (phase) {
+    val action: String get() = if (isHost) {
+        when {
+            blocked.isNotEmpty() -> blocked
+            phase == Phase.QUEUED -> "取消排队"
+            newer -> "更新"
+            else -> "检查更新"
+        }
+    } else if (installed) "打开" else when (phase) {
         Phase.IDLE -> if (blocked.isEmpty()) "下载" else blocked
         Phase.QUEUED -> "暂停排队"
         Phase.ACTIVE -> "暂停下载"
@@ -30,6 +37,11 @@ internal class Listing(val app: Candidate, val file: File) {
         Phase.FAILED -> "重试"
     }
     fun options(): List<String> = buildList {
+        if (isHost) {
+            if (blocked.isEmpty()) add(action)
+            add("返回")
+            return@buildList
+        }
         if (blocked.isEmpty()) when (phase) {
             Phase.IDLE -> if (!installed) add("下载") else if (newer) add("更新")
             Phase.ACTIVE -> add("暂停下载")
@@ -49,8 +61,8 @@ internal class Listing(val app: Candidate, val file: File) {
 /** One session per host Activity. Detaching a page does not interrupt its downloads. */
 class DiscoverySession(private val activity: Activity, private val distribution: Distribution?) {
     constructor(activity: Activity, origin: String, signers: String) : this(activity,
-        if (origin.isBlank() || signers.isBlank()) null else
-            Distribution(origin, signers.split(',').map(String::trim).toSet()))
+        if (origin.isBlank()) null else
+            Distribution(origin, signers.split(',').map(String::trim).filter(String::isNotEmpty).toSet()))
 
     internal val scope = MainScope()
     private val folder = File(activity.filesDir, "recommended")
@@ -77,7 +89,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 val candidates = distribution.list(activity)
                 if (queue.active != null || installing != null) return@launch
                 val current = candidates.distinctBy { it.pkg }.distinctBy { it.release.sha256 }.map { app ->
-                    Listing(app, File(folder, app.release.sha256 + ".apk"))
+                    Listing(app, File(folder, app.release.sha256 + ".apk"), app.pkg == activity.packageName)
                 }
                 val pending = prefs.getString("pending", "").orEmpty().split(',')
                 val paused = prefs.getStringSet("paused", emptySet()).orEmpty()
@@ -86,7 +98,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                     for (item in current) {
                         currentCoroutineContext().ensureActive()
                         readInstalled(item)
-                        if (item.blocked.isNotEmpty() || (item.installed && !item.newer)) continue
+                        if (item.isHost || item.blocked.isNotEmpty() || (item.installed && !item.newer)) continue
                         val len = item.file.length()
                         if (len == item.app.release.size) {
                             try {
@@ -120,7 +132,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 }
                 for (id in pending) {
                     val item = byId[id] ?: continue
-                    if (item.blocked.isEmpty() && (!item.installed || item.newer) &&
+                    if (!item.isHost && item.blocked.isEmpty() && (!item.installed || item.newer) &&
                         item.phase in listOf(Phase.IDLE, Phase.PAUSED)) {
                         item.phase = Phase.QUEUED
                         queue.offer(id)
@@ -197,6 +209,22 @@ class DiscoverySession(private val activity: Activity, private val distribution:
 
     internal fun act(item: Listing, action: String) {
         if (item !in items || !scope.isActive) return
+        if (item.isHost) {
+            if (action == "返回" || action != item.action) return
+            when {
+                item.blocked.isNotEmpty() -> notice(item.blocked)
+                item.phase == Phase.QUEUED -> {
+                    item.phase = Phase.IDLE
+                    page?.update()
+                }
+                queue.active != null -> {
+                    item.phase = Phase.QUEUED
+                    page?.update()
+                }
+                else -> checkHost()
+            }
+            return
+        }
         when (action) {
             "返回" -> return
             "打开" -> {
@@ -251,9 +279,20 @@ class DiscoverySession(private val activity: Activity, private val distribution:
         }
     }
 
+    private fun checkHost() {
+        if (page == null || activity.isFinishing || activity.isDestroyed) return
+        AppUpdater.checkAndPrompt(activity, scope, interactive = true, distribution = distribution)
+    }
+
     private fun pump() {
         if (!scope.isActive || queue.active != null) return
-        val id = queue.acquire() ?: return
+        val id = queue.acquire() ?: run {
+            val host = items.firstOrNull { it.isHost && it.phase == Phase.QUEUED } ?: return
+            host.phase = Phase.IDLE
+            page?.update()
+            if (page?.hasWindowFocus() == true && host.blocked.isEmpty()) checkHost()
+            return
+        }
         val item = items.first { it.id == id }
         item.phase = Phase.ACTIVE
         changed()

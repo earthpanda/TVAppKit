@@ -27,7 +27,8 @@ data class DiscoveryStyle @JvmOverloads constructor(
     val muted: Int = 0xffa9a8b7.toInt(), val surface: Int = 0xff20212b.toInt(),
     val highlight: Int = 0xff33434f.toInt(), val iconSize: Int = 156,
     val corner: Int = 36, val columns: Int = 5, val font: Typeface = Typeface.DEFAULT,
-    val card: DiscoveryCard? = null
+    val card: DiscoveryCard? = null,
+    val iconOutset: Int = 0
 )
 
 /** Embeddable 1524 x 1080 pt content area. The host owns its navigation and theme. */
@@ -39,13 +40,16 @@ class DiscoveryPanel @JvmOverloads constructor(
     private var ui = MainScope()
     private val cols = style.columns.also { require(it > 0) }
     private val card = style.card
-    private val tileWidth = card?.width ?: (1524 / cols)
+    private val outset = style.iconOutset
+    private val rowWidth = 1524 + 2 * outset
+    private val tileWidth = card?.width ?: (style.iconSize + 2 * ((1524 / cols - style.iconSize) / 2))
     private val tileHeight = card?.height ?: 360
     private val inset = (tileWidth - style.iconSize) / 2
     private val grid = VerticalGridView(host)
     private val emptyArea = FrameLayout(host)
     private val foot = FrameLayout(host)
     private val info = text(22, style.muted)
+    private val detail = text(22, style.accent)
     private val actions = LinearLayout(host).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
     private val ok = text(23, style.foreground)
     private val summary = text(22, style.muted)
@@ -56,6 +60,7 @@ class DiscoveryPanel @JvmOverloads constructor(
     private var column = 0
     private var jump = false
     private var pending = -1
+    private var rapidMove = false
     private var attached = false
     private fun pt(v: Int) = (v * scale).roundToInt()
     private fun bg(color: Int, radius: Int, focus: Boolean = false) = GradientDrawable().apply {
@@ -95,8 +100,11 @@ class DiscoveryPanel @JvmOverloads constructor(
     }
 
     init {
+        require(outset == 0 || (card == null && cols > 1 && outset in 1..inset))
+        setPadding(pt(outset), 0, pt(outset), 0)
+        if (outset > 0) clipToPadding = false
         if (card == null) {
-            require(tileWidth >= style.iconSize + 48)
+            require(style.iconSize > 0 && tileWidth >= style.iconSize + 48)
         } else {
             require(card.gap >= 0 && tileWidth >= style.iconSize && style.iconSize > 0)
             require(tileWidth * cols + card.gap * (cols - 1) <= 1524)
@@ -120,11 +128,22 @@ class DiscoveryPanel @JvmOverloads constructor(
         grid.itemAnimator = null
         grid.overScrollMode = OVER_SCROLL_NEVER
         grid.visibility = GONE
-        put(grid, 0, 190, 1524, 728)
+        put(grid, -outset, 190, rowWidth, 728)
         put(emptyArea, 0, 190, 1524, 728)
         put(foot, 0, 948, 1524, 89)
         foot.put(View(host).apply { setBackgroundColor(0x22ffffff) }, 0, 0, 1524, 2)
-        foot.put(info, 0, 12, 860, 74)
+        val metadata = LinearLayout(host).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            info.maxWidth = pt(545)
+            addView(info, LayoutParams.WRAP_CONTENT, pt(74))
+            addView(View(host).apply { setBackgroundColor(0x44ffffff) },
+                LinearLayout.LayoutParams(pt(2).coerceAtLeast(1), pt(22)).apply {
+                    leftMargin = pt(22)
+                    rightMargin = pt(22)
+                })
+            addView(detail, LinearLayout.LayoutParams(0, pt(74), 1f))
+        }
+        foot.put(metadata, 0, 12, 866, 74)
         foot.put(actions, 878, 12, 646, 74)
         hint("OK", ok) { activate() }
         menuKey.text = "管理应用"
@@ -231,7 +250,7 @@ class DiscoveryPanel @JvmOverloads constructor(
         if (!tile.requestFocus()) return false
         pending = -1
         footer()
-        tile.invalidate()
+        tile.refresh()
         return true
     }
 
@@ -256,17 +275,18 @@ class DiscoveryPanel @JvmOverloads constructor(
     }
 
     private fun status(item: Listing): String = when(item.phase) {
-        Phase.ACTIVE -> (if(item.installed) "更新中 " else "下载中 ") + item.percent + "%"
-        Phase.PAUSED -> "已暂停 · ${item.percent}%"
-        Phase.QUEUED -> "排队中 · 第 ${session.waiting.indexOf(item.id)+1} 位"
+        Phase.ACTIVE -> if(item.installed) "更新中" else "下载中"
+        Phase.PAUSED -> "已暂停"
+        Phase.QUEUED -> "排队中"
         Phase.STOPPING -> "正在停止"
         Phase.CHECKING -> "正在校验"
         Phase.READY -> if(item.installed) "更新包待安装" else "待安装"
         Phase.FAILED -> item.error
         Phase.IDLE -> when {
-            item.installed -> "已安装"
             item.blocked.isNotBlank() -> item.blocked
-            else -> "下载"
+            item.newer -> "可更新"
+            item.installed -> "已安装"
+            else -> "未安装"
         }
     }
 
@@ -280,29 +300,40 @@ class DiscoveryPanel @JvmOverloads constructor(
         val item=session.items.getOrNull(selected) ?: return
         session.act(item,item.action)
     }
+    private var lastItem: Listing? = null
+    private fun showStatus(item: Listing) {
+        val value = when (item.phase) {
+            Phase.ACTIVE, Phase.PAUSED -> status(item) + " " + item.percent + "%"
+            Phase.QUEUED -> {
+                val position = session.waiting.indexOf(item.id) + 1
+                if (position > 0) "排队中 · 第 $position 位" else "排队中"
+            }
+            else -> status(item)
+        }
+        if (detail.text != value) detail.text = value
+    }
     private fun footer() {
         val item = session.items.getOrNull(selected) ?: return
-        info.text = android.text.SpannableString(item.app.name + "      " + meta(item)).apply {
+        if (ok.text != item.action) ok.text = item.action
+        showStatus(item)
+        if (lastItem === item) return
+        lastItem = item
+        val line = item.app.name + "      " + meta(item)
+        info.text = android.text.SpannableString(line).apply {
             setSpan(android.text.style.ForegroundColorSpan(style.foreground), 0, item.app.name.length, 0)
         }
-        ok.text = item.action
     }
     internal fun update() {
-        val count = session.items.count { it.phase == Phase.ACTIVE || it.phase == Phase.CHECKING }
         val updates = session.items.count { it.newer }
-        val queued = session.waiting.size
-        summary.text = listOfNotNull(
-            if (count > 0) "↓  $count 个下载中" else null,
-            if (queued > 0) "$queued 个排队中" else null,
-            if (updates > 0) "↻  $updates 个可更新" else null
-        ).joinToString("     |     ")
+        summary.text = if (updates > 0) "↻  $updates 个可更新" else ""
         footer()
         for (n in 0 until grid.childCount) (grid.getChildAt(n) as? Row)?.cells?.forEach { it.refresh() }
     }
     internal fun progress(item: Listing) {
+        if (session.items.getOrNull(selected) === item) showStatus(item)
         for (n in 0 until grid.childCount) {
             val row = grid.getChildAt(n) as? Row ?: continue
-            row.cells.firstOrNull { it.entry === item }?.let { it.refresh(); return }
+            row.cells.firstOrNull { it.entry === item }?.let { it.redrawProgress(); return }
         }
     }
 
@@ -321,10 +352,11 @@ class DiscoveryPanel @JvmOverloads constructor(
         private var start = 0
         private var count = 0
         init {
-            layoutParams = RecyclerView.LayoutParams(pt(1524), pt(tileHeight))
+            layoutParams = RecyclerView.LayoutParams(pt(rowWidth), pt(tileHeight))
             isFocusable = false
             cells.forEachIndexed { c, cell ->
-                val x = if (card == null) c * 1524 / cols else c * (tileWidth + card.gap)
+                val x = if (card == null) c * (rowWidth - tileWidth) / maxOf(1, cols - 1)
+                    else c * (tileWidth + card.gap)
                 put(cell, x, 0, tileWidth, tileHeight)
             }
         }
@@ -371,20 +403,65 @@ class DiscoveryPanel @JvmOverloads constructor(
         }
     }
 
+    // Draw inside the top-right corner, in a 205 pt icon coordinate system.
+    private val ribbon = Path().apply {
+        moveTo(-100f, 0f)
+        lineTo(-52f, 0f)
+        lineTo(0f, 52f)
+        lineTo(0f, 100f)
+        close()
+    }
+    private val ribbonPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        textSize = 21f
+        typeface = Typeface.create(this@DiscoveryPanel.style.font, Typeface.BOLD)
+    }
+    private val ribbonBaseline = -(ribbonPaint.ascent() + ribbonPaint.descent()) / 2f
+
     private inner class Tile : FrameLayout(host) {
         var entry: Listing? = null
         private var position = 0
         private var imageJob: Job? = null
         private val size = style.iconSize
         val image = IconView(style.corner)
-        private val title = text(if (card == null) 26 else 20, style.foreground, card != null)
-        private val sub = text(if (card == null) 21 else 17, style.muted)
-        private val badge = text(19,style.surface,true)
+        private val title = text(if (card == null) 28 else 20, style.foreground, card != null)
         private val placeholder = text(62,style.accent,true)
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
         private val backgroundPaint = card?.let { Paint(Paint.ANTI_ALIAS_FLAG) }
         private val ring = RectF()
         private val focusRect = RectF()
+        private val artwork = object : FrameLayout(host) {
+            override fun dispatchDraw(canvas: Canvas) {
+                val item = entry ?: return
+                super.dispatchDraw(canvas)
+                drawIconOverlay(canvas, item)
+                if (item.installed) {
+                    canvas.save()
+                    canvas.translate(image.right.toFloat(), image.top.toFloat())
+                    val factor = image.width / 205f
+                    canvas.scale(factor, factor)
+                    ribbonPaint.color = if (item.newer) style.accent else 0xffb3e6cf.toInt()
+                    canvas.drawPath(ribbon, ribbonPaint)
+                    canvas.translate(-38f, 38f)
+                    canvas.rotate(45f)
+                    ribbonPaint.color = 0xff102232.toInt()
+                    canvas.drawText(if (item.newer) "可更新" else "已安装", 0f, ribbonBaseline, ribbonPaint)
+                    canvas.restore()
+                }
+            }
+        }
+        private val bold = Typeface.create(style.font, Typeface.BOLD)
+        private fun setZoom(focused: Boolean, animate: Boolean) {
+            if (card != null) return
+            artwork.animate().cancel()
+            val zoom = if (focused) 1f + minOf(.06f, 13f / size) else 1f
+            if (animate && isLaidOut && isAttachedToWindow) {
+                artwork.animate().scaleX(zoom).scaleY(zoom).setDuration(150).start()
+            } else {
+                artwork.scaleX = zoom
+                artwork.scaleY = zoom
+            }
+        }
 
         init {
             isClickable=true
@@ -392,23 +469,15 @@ class DiscoveryPanel @JvmOverloads constructor(
             placeholder.gravity=Gravity.CENTER
             placeholder.background=bg(style.highlight,style.corner)
             val top = if (card == null) 19 else inset
-            put(placeholder, inset, top, size, size)
-            put(image, inset, top, size, size)
+            put(artwork, 0, 0, tileWidth, size + top * 2)
+            artwork.put(placeholder, inset, top, size, size)
+            artwork.put(image, inset, top, size, size)
             title.gravity=Gravity.CENTER
-            sub.gravity=Gravity.CENTER
-            badge.gravity=Gravity.CENTER
-            badge.text="可更新"
-            badge.background=bg(style.accent,22).also { it.setStroke(pt(3),style.surface) }
             val bottom = top + size
             if (card == null) {
                 put(title, 6, bottom + 23, tileWidth - 12, 42)
-                put(sub, 0, bottom + 65, tileWidth, 35)
-                put(badge, inset + size - 70, 9, 93, 41)
             } else {
-                val labelTop = bottom + (tileHeight - bottom - 46) / 2
-                put(title, inset, labelTop, size, 25)
-                put(sub, inset, labelTop + 25, size, 21)
-                put(badge, inset + size - 99, top + 6, 93, 41)
+                put(title, inset, bottom + (tileHeight - bottom - 32) / 2, size, 32)
             }
             setOnFocusChangeListener { _, focused ->
                 if (focused && (pending < 0 || pending == position)) {
@@ -417,7 +486,8 @@ class DiscoveryPanel @JvmOverloads constructor(
                     pending=-1
                     footer()
                 }
-                if (card == null) title.typeface = if (focused) Typeface.create(style.font, Typeface.BOLD) else style.font
+                if (card == null) title.typeface = if (focused) bold else style.font
+                setZoom(focused, focused && pending < 0 && !rapidMove)
                 refresh()
             }
             setOnTouchListener { v, event ->
@@ -429,7 +499,10 @@ class DiscoveryPanel @JvmOverloads constructor(
                 false
             }
             setOnKeyListener { _, key, event ->
-                if(event.action==KeyEvent.ACTION_DOWN) navigate(position,key) else false
+                if(event.action==KeyEvent.ACTION_DOWN) {
+                    rapidMove = event.repeatCount > 0
+                    try { navigate(position,key) } finally { rapidMove = false }
+                } else false
             }
             setOnClickListener {
                 selected=position
@@ -443,15 +516,23 @@ class DiscoveryPanel @JvmOverloads constructor(
             }
         }
         fun recycle() {
+            setZoom(false, false)
             imageJob?.cancel()
             image.bind(null)
             entry=null
             title.text = ""
-            sub.text = ""
             placeholder.text = ""
             contentDescription = null
             isFocusable = false
             visibility = GONE
+        }
+        override fun onDetachedFromWindow() {
+            setZoom(false, false)
+            super.onDetachedFromWindow()
+        }
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            setZoom(isFocused, false)
         }
         fun bind(item: Listing, index: Int) {
             recycle()
@@ -475,33 +556,32 @@ class DiscoveryPanel @JvmOverloads constructor(
             }
             refresh()
         }
+        fun redrawProgress() = artwork.invalidate()
         fun refresh() {
             val item=entry ?: return
             val state=status(item)
-            val line=when (state) { "已安装" -> "✓  已安装"; "下载" -> "↓  下载"; else -> state }
-            if(sub.text!=line) sub.text=line
-            sub.setTextColor(if(isFocused || item.phase==Phase.ACTIVE || item.phase==Phase.READY) style.accent else style.muted)
-            badge.visibility=if(item.newer) VISIBLE else GONE
-            contentDescription=item.app.name+"，"+state+(if(item.newer)"，可更新" else "")+"，确定"+item.action
-            invalidate()
+            contentDescription=item.app.name+"，"+state+"，确定"+item.action
+            artwork.invalidate()
+            if (card != null) invalidate()
         }
         override fun dispatchDraw(canvas: Canvas) {
-            val item=entry ?: return
+            if (entry == null) return
+            card?.background?.draw(canvas, requireNotNull(backgroundPaint), width, height, isFocused && pending < 0)
+            super.dispatchDraw(canvas)
+        }
+        private fun drawIconOverlay(canvas: Canvas, item: Listing) {
             val cx=image.left + image.width/2f
             val cy=image.top + image.height/2f
             val radius=pt(style.corner).toFloat()
             val focused = isFocused && pending < 0
-            if (card != null) {
-                card.background.draw(canvas, requireNotNull(backgroundPaint), width, height, focused)
-            } else if (focused) {
-                val border = pt(12).toFloat()
+            if (card == null) {
+                val border = if (focused) pt(8).toFloat() else -scale
                 focusRect.set(image.left-border,image.top-border,image.right+border,image.bottom+border)
-                pen.color=style.accent
+                pen.color=if (focused) style.accent else 0x14ffffff
                 pen.style=Paint.Style.STROKE
-                pen.strokeWidth=pt(4).coerceAtLeast(1).toFloat()
+                pen.strokeWidth=if (focused) pt(2).coerceAtLeast(1).toFloat() else 1.5f * scale
                 canvas.drawRoundRect(focusRect,radius+border,radius+border,pen)
             }
-            super.dispatchDraw(canvas)
             if (item.phase != Phase.ACTIVE && item.phase != Phase.PAUSED && item.phase != Phase.QUEUED) return
             pen.style=Paint.Style.FILL
             pen.color=0x99050913.toInt()
