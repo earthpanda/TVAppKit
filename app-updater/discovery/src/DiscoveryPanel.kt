@@ -15,11 +15,19 @@ import kotlinx.coroutines.*
 import java.util.Locale
 import kotlin.math.roundToInt
 
+/** Optional full-card focus. Layout dimensions are in pt, drawing bounds in pixels. */
+data class DiscoveryCard(val width: Int, val height: Int, val gap: Int, val background: Background) {
+    fun interface Background {
+        fun draw(canvas: Canvas, paint: Paint, width: Int, height: Int, focused: Boolean)
+    }
+}
+
 data class DiscoveryStyle @JvmOverloads constructor(
     val accent: Int = 0xffa8dafa.toInt(), val foreground: Int = 0xfff7f6fb.toInt(),
     val muted: Int = 0xffa9a8b7.toInt(), val surface: Int = 0xff20212b.toInt(),
     val highlight: Int = 0xff33434f.toInt(), val iconSize: Int = 156,
-    val corner: Int = 36, val columns: Int = 5, val font: Typeface = Typeface.DEFAULT
+    val corner: Int = 36, val columns: Int = 5, val font: Typeface = Typeface.DEFAULT,
+    val card: DiscoveryCard? = null
 )
 
 /** Embeddable 1524 x 1080 pt content area. The host owns its navigation and theme. */
@@ -29,7 +37,11 @@ class DiscoveryPanel @JvmOverloads constructor(
     private val style: DiscoveryStyle = DiscoveryStyle()
 ) : FrameLayout(host) {
     private var ui = MainScope()
-    private val cols = style.columns.also { require(it > 0 && 1524 / it >= style.iconSize + 48) }
+    private val cols = style.columns.also { require(it > 0) }
+    private val card = style.card
+    private val tileWidth = card?.width ?: (1524 / cols)
+    private val tileHeight = card?.height ?: 360
+    private val inset = (tileWidth - style.iconSize) / 2
     private val grid = VerticalGridView(host)
     private val emptyArea = FrameLayout(host)
     private val foot = FrameLayout(host)
@@ -83,14 +95,25 @@ class DiscoveryPanel @JvmOverloads constructor(
     }
 
     init {
+        if (card == null) {
+            require(tileWidth >= style.iconSize + 48)
+        } else {
+            require(card.gap >= 0 && tileWidth >= style.iconSize && style.iconSize > 0)
+            require(tileWidth * cols + card.gap * (cols - 1) <= 1524)
+            require(tileHeight >= inset + style.iconSize + 50)
+            grid.setVerticalSpacing(pt(card.gap))
+        }
         put(text(38, style.foreground, true).apply { text = "发现" }, 0, 47, 800, 57)
         put(text(21, style.muted).apply { text = "推荐应用" }, 0, 110, 800, 35)
         summary.gravity = Gravity.END or Gravity.CENTER_VERTICAL
         put(summary, 808, 54, 710, 60)
         grid.setNumColumns(1)
+        grid.setDefaultFocusHighlightEnabled(false)
         grid.setWindowAlignment(VerticalGridView.WINDOW_ALIGN_BOTH_EDGE)
-        grid.setWindowAlignmentOffset(pt(180))
-        grid.setWindowAlignmentOffsetPercent(-1f)
+        if (card == null) {
+            grid.setWindowAlignmentOffset(pt(tileHeight / 2))
+            grid.setWindowAlignmentOffsetPercent(-1f)
+        }
         grid.setItemViewCacheSize(1)
         grid.recycledViewPool.setMaxRecycledViews(0, 3)
         grid.setHasFixedSize(true)
@@ -298,9 +321,12 @@ class DiscoveryPanel @JvmOverloads constructor(
         private var start = 0
         private var count = 0
         init {
-            layoutParams = RecyclerView.LayoutParams(pt(1524), pt(360))
+            layoutParams = RecyclerView.LayoutParams(pt(1524), pt(tileHeight))
             isFocusable = false
-            cells.forEachIndexed { c, cell -> put(cell, c * 1524 / cols, 0, 1524 / cols, 360) }
+            cells.forEachIndexed { c, cell ->
+                val x = if (card == null) c * 1524 / cols else c * (tileWidth + card.gap)
+                put(cell, x, 0, tileWidth, tileHeight)
+            }
         }
         fun bind(row: Int) {
             start = row * cols
@@ -350,56 +376,68 @@ class DiscoveryPanel @JvmOverloads constructor(
         private var position = 0
         private var imageJob: Job? = null
         private val size = style.iconSize
-        private val widthPt = 1524/cols
-        private val leftPt = (widthPt-size)/2
         val image = IconView(style.corner)
-        private val title = text(26, style.foreground)
-        private val sub = text(21, style.muted)
+        private val title = text(if (card == null) 26 else 20, style.foreground, card != null)
+        private val sub = text(if (card == null) 21 else 17, style.muted)
         private val badge = text(19,style.surface,true)
         private val placeholder = text(62,style.accent,true)
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val backgroundPaint = card?.let { Paint(Paint.ANTI_ALIAS_FLAG) }
         private val ring = RectF()
         private val focusRect = RectF()
 
         init {
-            isFocusable=true
             isClickable=true
             setDefaultFocusHighlightEnabled(false)
             placeholder.gravity=Gravity.CENTER
             placeholder.background=bg(style.highlight,style.corner)
-            put(placeholder,leftPt,19,size,size)
-            put(image,leftPt,19,size,size)
+            val top = if (card == null) 19 else inset
+            put(placeholder, inset, top, size, size)
+            put(image, inset, top, size, size)
             title.gravity=Gravity.CENTER
             sub.gravity=Gravity.CENTER
-            put(title,6,198,widthPt-12,42)
-            put(sub,0,240,widthPt,35)
             badge.gravity=Gravity.CENTER
             badge.text="可更新"
             badge.background=bg(style.accent,22).also { it.setStroke(pt(3),style.surface) }
-            put(badge,leftPt+size-70,9,93,41)
+            val bottom = top + size
+            if (card == null) {
+                put(title, 6, bottom + 23, tileWidth - 12, 42)
+                put(sub, 0, bottom + 65, tileWidth, 35)
+                put(badge, inset + size - 70, 9, 93, 41)
+            } else {
+                val labelTop = bottom + (tileHeight - bottom - 46) / 2
+                put(title, inset, labelTop, size, 25)
+                put(sub, inset, labelTop + 25, size, 21)
+                put(badge, inset + size - 99, top + 6, 93, 41)
+            }
             setOnFocusChangeListener { _, focused ->
                 if (focused && (pending < 0 || pending == position)) {
+                    if (pending < 0) column = position % cols
                     selected=position
                     pending=-1
                     footer()
                 }
-                title.typeface=if(focused) Typeface.create(style.font,Typeface.BOLD) else style.font
-                invalidate()
+                if (card == null) title.typeface = if (focused) Typeface.create(style.font, Typeface.BOLD) else style.font
                 refresh()
+            }
+            setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    cancelEntry()
+                    column = position % cols
+                    v.requestFocusFromTouch()
+                }
+                false
             }
             setOnKeyListener { _, key, event ->
                 if(event.action==KeyEvent.ACTION_DOWN) navigate(position,key) else false
             }
             setOnClickListener {
                 selected=position
-                if (isInTouchMode) column=position%cols
-                requestFocusFromTouch()
                 footer()
                 activate()
             }
             setOnLongClickListener {
-                selected=position; column=position%cols
-                requestFocusFromTouch()
+                selected=position
                 manage()
                 true
             }
@@ -419,7 +457,7 @@ class DiscoveryPanel @JvmOverloads constructor(
             recycle()
             entry=item
             visibility = VISIBLE
-            isFocusable = true
+            isFocusableInTouchMode = true
             position=index
             title.text=item.app.name
             placeholder.text=item.app.name.take(1)
@@ -451,10 +489,13 @@ class DiscoveryPanel @JvmOverloads constructor(
             val item=entry ?: return
             val cx=image.left + image.width/2f
             val cy=image.top + image.height/2f
-            val border=pt(12).toFloat()
-            focusRect.set(image.left-border,image.top-border,image.right+border,image.bottom+border)
             val radius=pt(style.corner).toFloat()
-            if (isFocused && pending<0) {
+            val focused = isFocused && pending < 0
+            if (card != null) {
+                card.background.draw(canvas, requireNotNull(backgroundPaint), width, height, focused)
+            } else if (focused) {
+                val border = pt(12).toFloat()
+                focusRect.set(image.left-border,image.top-border,image.right+border,image.bottom+border)
                 pen.color=style.accent
                 pen.style=Paint.Style.STROKE
                 pen.strokeWidth=pt(4).coerceAtLeast(1).toFloat()
