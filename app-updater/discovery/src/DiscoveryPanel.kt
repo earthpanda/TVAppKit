@@ -12,7 +12,6 @@ import android.widget.*
 import androidx.leanback.widget.VerticalGridView
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.*
-import java.util.Locale
 import kotlin.math.roundToInt
 
 /** Optional full-card focus. Layout dimensions are in pt, drawing bounds in pixels. */
@@ -48,7 +47,8 @@ class DiscoveryPanel @JvmOverloads constructor(
     private val grid = VerticalGridView(host)
     private val emptyArea = FrameLayout(host)
     private val foot = FrameLayout(host)
-    private val info = text(22, style.muted)
+    private val info = text(22, style.foreground)
+    private val version = text(22, style.muted)
     private val detail = text(22, style.accent)
     private val actions = LinearLayout(host).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
     private val ok = text(23, style.foreground)
@@ -134,8 +134,11 @@ class DiscoveryPanel @JvmOverloads constructor(
         foot.put(View(host).apply { setBackgroundColor(0x22ffffff) }, 0, 0, 1524, 2)
         val metadata = LinearLayout(host).apply {
             gravity = Gravity.CENTER_VERTICAL
-            info.maxWidth = pt(545)
             addView(info, LayoutParams.WRAP_CONTENT, pt(74))
+            version.maxWidth = pt(242)
+            addView(version, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, pt(74)).apply {
+                leftMargin = pt(24)
+            })
             addView(View(host).apply { setBackgroundColor(0x44ffffff) },
                 LinearLayout.LayoutParams(pt(2).coerceAtLeast(1), pt(22)).apply {
                     leftMargin = pt(22)
@@ -143,8 +146,8 @@ class DiscoveryPanel @JvmOverloads constructor(
                 })
             addView(detail, LinearLayout.LayoutParams(0, pt(74), 1f))
         }
-        foot.put(metadata, 0, 12, 866, 74)
-        foot.put(actions, 878, 12, 646, 74)
+        foot.put(metadata, 0, 12, 960, 74)
+        foot.put(actions, 972, 12, 552, 74)
         hint("OK", ok) { activate() }
         menuKey.text = "管理应用"
         hint("MENU", menuKey) { manage() }
@@ -160,12 +163,19 @@ class DiscoveryPanel @JvmOverloads constructor(
         session.page = this
         session.load()
     }
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && session.page === this) session.windowReturned()
+    }
     override fun onDetachedFromWindow() {
         detach()
         super.onDetachedFromWindow()
     }
     internal fun detach() {
-        if (session.page === this) session.page = null
+        if (session.page === this) {
+            session.leavePage()
+            session.page = null
+        }
         attached = false
         cancelEntry()
         menu?.dismiss()
@@ -290,20 +300,23 @@ class DiscoveryPanel @JvmOverloads constructor(
         }
     }
 
-    private fun meta(item: Listing): String {
-        val release = item.app.release
-        val size = if (release.size < 1024*1024) "%.1f KB".format(Locale.ROOT,release.size/1024.0)
-            else "%.1f MB".format(Locale.ROOT,release.size/1048576.0)
-        return "v${release.versionName}   ·   $size"
-    }
+    private fun meta(item: Listing) = "v${item.app.release.versionName}   ·   ${item.totalSize}"
     private fun activate() {
         val item=session.items.getOrNull(selected) ?: return
         session.act(item,item.action)
     }
     private var lastItem: Listing? = null
+    private var showingProgress = false
+    // Reserve the entire range once, including sub-MB files rounding up to 1024.0 KB.
+    private val progressWidth by lazy {
+        val paint = detail.paint
+        val maxLabel = maxOf(paint.measureText("下载中 100% · 888.8 MB / 888.8 MB"),
+            paint.measureText("已暂停 100% · 8888.8 KB / 8888.8 KB"))
+        maxOf(pt(416), maxLabel.roundToInt() + pt(18))
+    }
     private fun showStatus(item: Listing) {
         val value = when (item.phase) {
-            Phase.ACTIVE, Phase.PAUSED -> status(item) + " " + item.percent + "%"
+            Phase.ACTIVE, Phase.PAUSED -> status(item) + " " + item.progressText
             Phase.QUEUED -> {
                 val position = session.waiting.indexOf(item.id) + 1
                 if (position > 0) "排队中 · 第 $position 位" else "排队中"
@@ -316,12 +329,17 @@ class DiscoveryPanel @JvmOverloads constructor(
         val item = session.items.getOrNull(selected) ?: return
         if (ok.text != item.action) ok.text = item.action
         showStatus(item)
-        if (lastItem === item) return
+        val progress = item.phase == Phase.ACTIVE || item.phase == Phase.PAUSED
+        if (lastItem === item && showingProgress == progress) return
         lastItem = item
-        val line = item.app.name + "      " + meta(item)
-        info.text = android.text.SpannableString(line).apply {
-            setSpan(android.text.style.ForegroundColorSpan(style.foreground), 0, item.app.name.length, 0)
-        }
+        showingProgress = progress
+        val label = if (progress) "v${item.app.release.versionName}" else meta(item)
+        version.text = label
+        val versionWidth = minOf(version.maxWidth, version.paint.measureText(label).roundToInt() + pt(4))
+        val reserved = if (progress) progressWidth else pt(242)
+        // Keep the divider and key hints stationary as the byte count gains digits.
+        info.maxWidth = (pt(960) - pt(24 + 46) - versionWidth - reserved).coerceAtLeast(0)
+        info.text = item.app.name
     }
     internal fun update() {
         val updates = session.items.count { it.newer }
@@ -435,17 +453,22 @@ class DiscoveryPanel @JvmOverloads constructor(
                 val item = entry ?: return
                 super.dispatchDraw(canvas)
                 drawIconOverlay(canvas, item)
-                if (item.installed) {
+                val badge = item.ribbon
+                if (badge != null) {
                     canvas.save()
                     canvas.translate(image.right.toFloat(), image.top.toFloat())
                     val factor = image.width / 205f
                     canvas.scale(factor, factor)
-                    ribbonPaint.color = if (item.newer) style.accent else 0xffb3e6cf.toInt()
+                    ribbonPaint.color = when {
+                        item.phase == Phase.READY -> 0xffffd18a.toInt()
+                        item.newer -> style.accent
+                        else -> 0xffb3e6cf.toInt()
+                    }
                     canvas.drawPath(ribbon, ribbonPaint)
                     canvas.translate(-38f, 38f)
                     canvas.rotate(45f)
                     ribbonPaint.color = 0xff102232.toInt()
-                    canvas.drawText(if (item.newer) "可更新" else "已安装", 0f, ribbonBaseline, ribbonPaint)
+                    canvas.drawText(badge, 0f, ribbonBaseline, ribbonPaint)
                     canvas.restore()
                 }
             }

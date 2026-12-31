@@ -14,11 +14,11 @@ TvUpdates updates = new TvUpdates(this, "owner/repository", origin);
 // 直接使用底层接口时，在启动阶段清理
 AppUpdater.cleanupInstalled(this)
 // 进入前台
-AppUpdater.checkAndPrompt(this, lifecycleScope, repository, interactive = false)
+AppUpdater.checkAndPrompt(this, lifecycleScope, repository, interactive = false, distribution = distribution)
 // 用户点击检查更新
 AppUpdater.checkAndPrompt(this, lifecycleScope, repository, interactive = true, distribution = distribution)
 ```
 
-repository 使用当前应用的 owner/repository。自动检查静默读取正式 Release 的 `releases/latest/download/update.json`，只接受同仓库正式附件路径。兼容六字段清单，全程无需 GitHub API。配置 [Distribution](../distribution/) 后手动检查和下载走自有服务，服务失败时提示用户。手动检查未配置服务时提示“更新服务尚未配置”，不会切换到 GitHub。迁移旧调用时必须补上服务配置。
+repository 使用当前应用的 owner/repository。接入 [Distribution](../distribution/) 后，自更新按正式库存选源。已入库应用的自动检查、手动检查和 APK 下载均使用自有服务，与是否有发现页、弹窗或推荐位无关。按包名查询时，只有服务明确返回 HTTP 404 和 NO_RELEASE，自动检查才访问本应用 GitHub 最新正式 Release 直链。配置缺失、网络错误、清单或校验异常均不得换源。手动检查始终使用自有服务。未入库时自动检查静默读取正式 Release 的 `releases/latest/download/update.json`，只接受同仓库正式附件路径。兼容六字段清单，全程无需 GitHub API。服务失败时手动检查提示用户。手动检查未配置服务时提示“更新服务尚未配置”，不会切换到 GitHub。迁移旧调用时必须补上服务配置。
 
 自更新失败或取消后从头下载。安装由系统确认，升级后的版本负责启动清理。启用这项能力不要求增加发现页。

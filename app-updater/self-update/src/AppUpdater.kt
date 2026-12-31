@@ -49,8 +49,15 @@ object AppUpdater {
         if (interactive) Toast.makeText(activity, "正在检查更新", Toast.LENGTH_SHORT).show()
         state.job = scope.launch(Dispatchers.Main.immediate) {
             try {
-                val release = if (interactive) requireNotNull(distribution).manual(activity)
-                    else check(activity, repository)
+                val release = when {
+                    distribution != null -> distribution.checkUpdate(activity) {
+                        if (interactive || repository.isBlank()) null else {
+                            if (BuildConfig.DEBUG) Log.i("AppUpdate", "NO_RELEASE，自动检查本应用正式 Release")
+                            check(activity, repository)
+                        }
+                    }
+                    else -> check(activity, repository)
+                }
                 if (activity.isFinishing || activity.isDestroyed) return@launch
                 if (release == null) {
                     Log.i("AppUpdate", "没有新版本")

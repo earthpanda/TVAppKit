@@ -11,7 +11,7 @@ class TvUpdates(
     origin: String
 ) {
     private val scope = MainScope()
-    // For self-updates Distribution.manual checks the installed signer directly.
+    // Self-updates check the installed signer directly.
     private val service = origin.takeIf { it.isNotBlank() }?.let { Distribution(it, emptySet()) }
 
     init {
@@ -19,7 +19,8 @@ class TvUpdates(
     }
 
     fun onStart() {
-        AppUpdater.checkAndPrompt(activity, scope, repository, interactive = false)
+        if (service == null) return
+        AppUpdater.checkAndPrompt(activity, scope, repository, interactive = false, distribution = service)
     }
 
     fun onStop() {

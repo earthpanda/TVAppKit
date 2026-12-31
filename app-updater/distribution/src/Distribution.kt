@@ -38,11 +38,16 @@ class Distribution(origin: String, trusted: Set<String>) {
             val source = checkNotNull(response.body).source()
             require(!source.request(limit.toLong()+1))
             val bytes = source.readByteArray()
-            if (optional && response.code == 404 &&
-                JSONObject(bytes.decodeToString()).optString("code") == "NO_RELEASE") return null
-            check(response.code == 200)
-            bytes
+            responseBody(response.code, bytes, optional)
         }
+    }
+
+    internal fun responseBody(status: Int, bytes: ByteArray, optional: Boolean): ByteArray? {
+        if (optional && status == 404 && JSONObject(bytes.decodeToString()).optString("code") == "NO_RELEASE") {
+            return null
+        }
+        check(status == 200)
+        return bytes
     }
 
     internal fun parse(m: JSONObject, expected: String): Candidate {
@@ -67,9 +72,15 @@ class Distribution(origin: String, trusted: Set<String>) {
         return Candidate(expected, release, signers, sdk, abis)
     }
 
-    suspend fun manual(context: Context): AvailableRelease? = withContext(Dispatchers.IO) {
+    suspend fun manual(context: Context): AvailableRelease? = checkUpdate(context) { null }
+
+    // Only the service's explicit NO_RELEASE response means the package is not listed.
+    internal suspend fun checkUpdate(
+        context: Context,
+        onUnlisted: suspend () -> AvailableRelease?
+    ): AvailableRelease? = withContext(Dispatchers.IO) {
         val pkg = context.packageName
-        val json = get("v1/apps/$pkg/update.json", 32768, true) ?: return@withContext null
+        val json = get("v1/apps/$pkg/update.json", 32768, true) ?: return@withContext onUnlisted()
         val candidate = parse(JSONObject(json.decodeToString()), pkg)
         require(candidate.compatible() && candidate.signers == candidate.installed(context)?.second)
         candidate.release.takeIf { it.versionCode > UpdatePackage.currentCode(context) }

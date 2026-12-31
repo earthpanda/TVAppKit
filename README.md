@@ -8,7 +8,7 @@ Android TV 应用的功能参考与可接入源码。可以只读一项功能，
 | --- | --- |
 | 在导航中加入「发现」，适配按键、焦点、主题和菜单 | [发现页面](app-updater/discovery/) |
 | 串行下载、暂停、继续、取消、进程重启恢复 | [下载队列](app-updater/downloads/) |
-| 从服务读取推荐目录和手动更新清单 | [分发接口](app-updater/distribution/) |
+| 从服务读取推荐目录和更新清单 | [分发接口](app-updater/distribution/) |
 | 自动检查、手动更新、升级提示 | [应用自更新](app-updater/self-update/) |
 | 校验 APK、授权、打开系统安装器 | [安装与校验](app-updater/installation/) |
 | 从正式签名 APK 生成十一字段 update.json | [发布工具](tools/) |

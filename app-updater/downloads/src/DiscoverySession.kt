@@ -9,6 +9,7 @@ import com.liulishuo.okdownload.core.cause.EndCause
 import com.liulishuo.okdownload.core.listener.DownloadListener2
 import kotlinx.coroutines.*
 import java.io.File
+import java.util.Locale
 
 internal enum class Phase { IDLE, QUEUED, ACTIVE, STOPPING, PAUSED, CHECKING, READY, FAILED }
 internal class Listing(val app: Candidate, val file: File, val isHost: Boolean = false) {
@@ -17,8 +18,21 @@ internal class Listing(val app: Candidate, val file: File, val isHost: Boolean =
     var newer = false
     var blocked = ""
     var phase = Phase.IDLE
-    var percent = 0
+    var downloadedBytes = 0L
+        set(value) { field = value.coerceIn(0L, app.release.size) }
+    val percent get() = (downloadedBytes * 100 / app.release.size).toInt()
+    private val useKb = app.release.size < 1024L * 1024
+    private fun amount(bytes: Long) = if (useKb) "%.1f KB".format(Locale.ROOT, bytes / 1024.0)
+        else "%.1f MB".format(Locale.ROOT, bytes / 1048576.0)
+    val totalSize = amount(app.release.size)
+    val progressText get() = "$percent% · ${amount(downloadedBytes)} / $totalSize"
     var error = ""
+    val ribbon: String? get() = when {
+        phase == Phase.READY -> "待安装"
+        newer -> "可更新"
+        installed -> "已安装"
+        else -> null
+    }
     val action: String get() = if (isHost) {
         when {
             blocked.isNotEmpty() -> blocked
@@ -72,6 +86,9 @@ class DiscoverySession(private val activity: Activity, private val distribution:
     private var stopping = Phase.PAUSED
     private var loadJob: Job? = null
     private var installing: Listing? = null
+    private val prompts = linkedSetOf<String>()
+    private var installerOpen = false
+    private var permissionFor: String? = null
     internal var items = emptyList<Listing>()
         private set
     internal var page: DiscoveryPanel? = null
@@ -103,6 +120,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                         if (len == item.app.release.size) {
                             try {
                                 item.app.verify(activity, item.file)
+                                item.downloadedBytes = len
                                 item.phase = Phase.READY
                             } catch (_: Exception) {
                                 item.phase = Phase.FAILED
@@ -111,7 +129,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                         } else if (item.id in paused || len > 0L) {
                             val pos = storeOffset(item)
                             if (pos in 1..len && len < item.app.release.size) {
-                                item.percent = (100 * pos / item.app.release.size).toInt()
+                                item.downloadedBytes = pos
                             }
                             item.phase = Phase.PAUSED
                         }
@@ -201,7 +219,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
     private fun storeOffset(item: Listing) =
         OkDownload.with().breakpointStore().get(task(item).id)?.totalOffset ?: 0L
     private fun discard(item: Listing) {
-        item.percent = 0
+        item.downloadedBytes = 0L
         runCatching { OkDownload.with().breakpointStore().remove(task(item).id) }
         item.file.delete()
     }
@@ -233,20 +251,9 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 if (intent == null) notice("没有可用的启动入口")
                 else try { activity.startActivity(intent) } catch (_: Exception) { notice("无法打开应用") }
             }
-            "安装" -> if (item.phase == Phase.READY && installing == null) {
-                loadJob?.cancel()
-                installing = item
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { item.app.verify(activity, item.file) }
-                        if (item.phase == Phase.READY && page != null && !activity.isFinishing && !activity.isDestroyed) {
-                            if (UpdatePackage.requestInstallPermission(activity)) UpdatePackage.install(activity, item.file)
-                            else notice("请允许安装，返回后再次选择安装")
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { notice("无法安装，请重新检查安装包或安装权限") }
-                    finally { installing = null }
-                }
+            "安装" -> if (item.phase == Phase.READY && installing !== item) {
+                prompts.add(item.id)
+                nextInstall()
             }
             "暂停下载", "暂停排队" -> stop(item, false)
             "取消下载", "删除安装包" -> stop(item, true)
@@ -265,6 +272,8 @@ class DiscoverySession(private val activity: Activity, private val distribution:
     }
 
     private fun stop(item: Listing, delete: Boolean) {
+        prompts.remove(item.id)
+        if (permissionFor == item.id) permissionFor = null
         loadJob?.cancel()
         if (queue.active == item.id) {
             stopping = if (delete) Phase.IDLE else Phase.PAUSED
@@ -276,6 +285,68 @@ class DiscoverySession(private val activity: Activity, private val distribution:
             if (delete) discard(item)
             item.phase = if (delete) Phase.IDLE else Phase.PAUSED
             changed()
+        }
+    }
+
+    internal fun leavePage() {
+        prompts.clear()
+        permissionFor = null
+        installerOpen = false
+    }
+
+    internal fun windowReturned() {
+        if (installerOpen) {
+            installerOpen = false
+            val id = permissionFor
+            permissionFor = null
+            if (id != null) {
+                if (!activity.packageManager.canRequestPackageInstalls()) {
+                    prompts.clear()
+                    return
+                }
+                // Continue the requested installation before later downloads.
+                val later = prompts.toList()
+                prompts.clear()
+                prompts.add(id)
+                prompts.addAll(later)
+            }
+        }
+        nextInstall()
+    }
+
+    // A verified file survives cancellation. Only a new completion or an explicit press
+    // adds a prompt, so reopening the page does not relaunch cancelled installers.
+    private fun nextInstall(fresh: Listing? = null) {
+        val panel = page ?: return
+        if (installerOpen || installing != null || !panel.hasWindowFocus() || !panel.isShown ||
+            activity.isFinishing || activity.isDestroyed || !scope.isActive) return
+        while (prompts.isNotEmpty()) {
+            val id = prompts.first()
+            prompts.remove(id)
+            val item = items.firstOrNull { it.id == id && it.phase == Phase.READY && it.blocked.isEmpty() }
+                ?: continue
+            loadJob?.cancel()
+            installing = item
+            scope.launch {
+                try {
+                    if (item !== fresh) withContext(Dispatchers.IO) { item.app.verify(activity, item.file) }
+                    if (item.phase != Phase.READY || page !== panel || !panel.isShown || !panel.hasWindowFocus() ||
+                        activity.isFinishing || activity.isDestroyed) return@launch
+                    if (UpdatePackage.requestInstallPermission(activity)) {
+                        UpdatePackage.install(activity, item.file)
+                    } else {
+                        permissionFor = id
+                        notice("请允许安装，返回后继续")
+                    }
+                    installerOpen = true
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { notice("无法安装，请重新检查安装包或安装权限") }
+                finally {
+                    installing = null
+                    if (!installerOpen && prompts.isNotEmpty()) panel.post { nextInstall() }
+                }
+            }
+            return
         }
     }
 
@@ -314,12 +385,12 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 }
                 if (item.file.length() != item.app.release.size) transfer(item)
                 if (item.phase == Phase.STOPPING) return@launch
+                item.downloadedBytes = item.app.release.size
                 item.phase = Phase.CHECKING
                 page?.update()
                 withContext(Dispatchers.IO) { item.app.verify(activity, item.file) }
                 if (item.phase != Phase.STOPPING) {
                     item.phase = Phase.READY
-                    item.percent = 100
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
@@ -338,8 +409,31 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 queue.release(id)
                 if (isActive) {
                     changed()
+                    if (item.phase == Phase.READY && page != null) {
+                        prompts.add(id)
+                        nextInstall(item)
+                    }
                     pump()
+                    if (item.phase == Phase.PAUSED) refreshPausedProgress(item)
                 }
+            }
+        }
+    }
+
+    // Cancellation can notify the UI before the final block is flushed. Let the
+    // queue proceed, then display the same checkpoint a subsequent resume uses.
+    private suspend fun refreshPausedProgress(item: Listing) {
+        repeat(5) { attempt ->
+            if (attempt > 0) delay(125)
+            if (item.phase != Phase.PAUSED || item !in items) return
+            val (offset, length) = withContext(Dispatchers.IO) {
+                runCatching { storeOffset(item) }.getOrNull() to item.file.length()
+            }
+            if (item.phase != Phase.PAUSED || item !in items) return
+            if (offset != null && offset in 0..length && (offset == length || attempt == 4)) {
+                item.downloadedBytes = offset
+                page?.progress(item)
+                return
             }
         }
     }
@@ -354,7 +448,7 @@ class DiscoverySession(private val activity: Activity, private val distribution:
                 if (!cont.isActive || item.phase != Phase.ACTIVE) return
                 val done = task.info?.totalOffset ?: return
                 if (done > item.app.release.size) { task.cancel(); return }
-                item.percent = (done * 100 / item.app.release.size).toInt()
+                item.downloadedBytes = done
                 page?.progress(item)
             }
             override fun taskEnd(task: DownloadTask, cause: EndCause, realCause: Exception?) {

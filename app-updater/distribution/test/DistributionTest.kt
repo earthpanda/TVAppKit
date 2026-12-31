@@ -14,6 +14,16 @@ class DistributionTest {
         .put("sha256",hash).put("size",12000)
         .put("supportedAbis",org.json.JSONArray()).put("signerSha256",org.json.JSONArray().put(hash))
 
+    @Test fun onlyExplicitUnlistedResponsePermitsAnotherSource() {
+        val absent = """{"code":"NO_RELEASE"}""".toByteArray()
+        assertNull(service.responseBody(404, absent, true))
+        assertSame(absent, service.responseBody(200, absent, true))
+        assertThrows(Exception::class.java) { service.responseBody(404, absent, false) }
+        assertThrows(Exception::class.java) { service.responseBody(503, absent, true) }
+        assertThrows(Exception::class.java) { service.responseBody(404, "{}".toByteArray(), true) }
+        assertThrows(Exception::class.java) { service.responseBody(404, "missing".toByteArray(), true) }
+    }
+
     @Test fun sourceAndIdentityAreBound() {
         assertEquals(12L, service.parse(manifest(),"org.example.demo").release.versionCode)
         assertThrows(Exception::class.java) { service.parse(manifest(),"org.example.other") }
